@@ -330,7 +330,12 @@ details.more[open] > summary::after { content: "▴"; }
   const DUP = new Map();
   for (const [a, b, merged] of D.dup) { for (const [x, y] of [[a, b], [b, a]]) { if (!DUP.has(x)) DUP.set(x, new Map()); DUP.get(x).set(y, merged ? "MERGED" : "PENDING"); } }
   const norm = (s) => String(s ?? "").replace(/\s+/g, "").toLowerCase();
-  const SEARCH = LOTS.map((l) => [norm(l.name), norm(l.addr)]);
+  // 이름·주소 검색 색인: 첫 화면을 빨리 띄우려고 처음 쓸 때(또는 한가할 때) 만든다
+  let SEARCH_ = null;
+  const searchIndex = () => (SEARCH_ ??= LOTS.map((l) => [norm(l.name), norm(l.addr)]));
+  setTimeout(searchIndex, 1500); // 첫 결과를 그린 뒤에 미리 준비
+  const REGION = new Map(); // 시설 번호 → 지역 묶음 이름(주소 해석 결과 재사용)
+  const regionKey = (i) => { let k = REGION.get(i); if (k === undefined) { const g = PS.regionOf(LOTS[i].addr); k = g ? (g.sido === g.sigungu ? g.sido : `${g.sido} ${g.sigungu}`) : ""; REGION.set(i, k); } return k; };
 
   $("srcInfo").textContent = `${D.source} 전국 ${LOTS.length.toLocaleString("ko-KR")}곳 (좌표 없는 ${D.noCoord}곳 제외, ${D.collected ? D.collected.slice(0, 10) : "-"} 수집)`;
 
@@ -358,10 +363,11 @@ details.more[open] > summary::after { content: "▴"; }
     const toks = text.trim().split(/\s+/).filter(Boolean).slice(0, 4).map(norm);
     if (!toks.length || toks.join("").length < 2) return null;
     const groups = new Map();
+    const SEARCH = searchIndex();
     for (let i = 0; i < SEARCH.length; i++) {
       const [n, a] = SEARCH[i];
       if (!toks.every((t) => n.includes(t) || a.includes(t))) continue;
-      const g = PS.regionOf(LOTS[i].addr), k = g ? (g.sido === g.sigungu ? g.sido : `${g.sido} ${g.sigungu}`) : "";
+      const k = regionKey(i);
       (groups.get(k) ?? groups.set(k, []).get(k)).push(LOTS[i]);
     }
     if (!groups.size) {
@@ -382,10 +388,14 @@ details.more[open] > summary::after { content: "▴"; }
 
   // 주차장 이름·주소 검색 → 그 시설을 중심으로
   const sug = $("suggest");
-  const hideSuggest = () => { sug.hidden = true; sug.innerHTML = ""; };
-  $("q").addEventListener("input", () => {
+  const hideSuggest = () => { clearTimeout(sugTimer); sug.hidden = true; sug.innerHTML = ""; };
+  // 글자를 칠 때마다 전국 시설을 훑지 않게 입력이 잠깐 멈췄을 때만 추천(느린 휴대폰에서 글자 밀림 방지)
+  let sugTimer = 0;
+  $("q").addEventListener("input", () => { clearTimeout(sugTimer); if (norm($("q").value).length < 2) { hideSuggest(); return; } sugTimer = setTimeout(suggest, 140); });
+  function suggest() {
     const q = norm($("q").value);
     if (q.length < 2) { hideSuggest(); return; }
+    const SEARCH = searchIndex();
     const hits = [];
     for (let i = 0; i < SEARCH.length && hits.length < 40; i++) {
       const [n, a] = SEARCH[i];
@@ -400,7 +410,7 @@ details.more[open] > summary::after { content: "▴"; }
     sug.innerHTML = top.length ? areaRow + top.map(([, i]) => `<li><button type="button" data-i="${i}">${esc(LOTS[i].name)}<small>${esc(LOTS[i].addr ?? "주소 없음")}</small></button></li>`).join("")
       : `<li><span class="center" style="display:block;padding:8px">일치하는 주차장이 없습니다. 다른 이름이나 동 이름으로 찾아보세요.</span></li>`;
     sug.hidden = false;
-  });
+  }
   sug.addEventListener("click", (e) => {
     const ab = e.target.closest("button[data-area]");
     if (ab && lastArea) { setCenter({ lat: lastArea.lat, lng: lastArea.lng, label: lastArea.label }, -1); hideSuggest(); run(); return; }
@@ -518,7 +528,7 @@ details.more[open] > summary::after { content: "▴"; }
   const hhmm = (m) => (m >= 60 ? `${Math.floor(m / 60)}시간${m % 60 ? ` ${m % 60}분` : ""}` : `${m}분`);
   function dayTable(f) {
     if (f.status !== "OK" || !(f.days.length > 1 || f.days.some((x) => x.freeMinutes > 0 || x.capped))) return "";
-    return `<div class="tbl"><table><caption style="text-align:left;color:var(--muted);font-size:12px">날짜별 요금 내역</caption><thead><tr><th>날짜</th><th>구분</th><th>이용</th><th>무료</th><th>요금</th></tr></thead><tbody>${f.days.map((x) =>
+    return `<div class="tbl" tabindex="0" role="region" aria-label="표(가로로 넘길 수 있음)"><table><caption style="text-align:left;color:var(--muted);font-size:12px">날짜별 요금 내역</caption><thead><tr><th>날짜</th><th>구분</th><th>이용</th><th>무료</th><th>요금</th></tr></thead><tbody>${f.days.map((x) =>
       `<tr><td>${esc(x.date.slice(5).replace("-", "/"))}</td><td>${esc(DAY[x.dayType] ?? x.dayType)}</td><td>${hhmm(x.minutes)}</td><td>${x.freeMinutes > 0 ? hhmm(x.freeMinutes) : "-"}</td><td>${won(x.fee)}${x.capped ? " (일 최대)" : ""}</td></tr>`).join("")}</tbody></table></div>`;
   }
 
@@ -621,8 +631,8 @@ details.more[open] > summary::after { content: "▴"; }
         <div class="detail">
           ${curveHtml(it.extra.curve, it.stayH)}
           ${dayTable(it.fee)}
-          ${l.rawRules.length ? `<div class="tbl"><table><thead><tr><th>구분</th><th>요일</th><th>시간대</th><th>요금</th></tr></thead><tbody>${l.rawRules.map(ruleRow).join("")}</tbody></table></div>` : `<p>요금 규칙 정보 없음 (무료 아님)</p>`}
-          ${l.sched.length ? `<div class="tbl"><table><thead><tr><th>요일</th><th>운영시간</th></tr></thead><tbody>${l.sched.map(schedRow).join("")}</tbody></table></div>` : `<p>운영시간 정보 없음 (24시간으로 간주하지 않음)</p>`}
+          ${l.rawRules.length ? `<div class="tbl" tabindex="0" role="region" aria-label="표(가로로 넘길 수 있음)"><table><thead><tr><th>구분</th><th>요일</th><th>시간대</th><th>요금</th></tr></thead><tbody>${l.rawRules.map(ruleRow).join("")}</tbody></table></div>` : `<p>요금 규칙 정보 없음 (무료 아님)</p>`}
+          ${l.sched.length ? `<div class="tbl" tabindex="0" role="region" aria-label="표(가로로 넘길 수 있음)"><table><thead><tr><th>요일</th><th>운영시간</th></tr></thead><tbody>${l.sched.map(schedRow).join("")}</tbody></table></div>` : `<p>운영시간 정보 없음 (24시간으로 간주하지 않음)</p>`}
           ${it.fee.status === "OK" && it.fee.assumptions.length ? `<p class="mixed">${esc(it.fee.assumptions[0])}</p>` : ""}
           ${l.pass != null ? `<p>월 정기권: ${won(l.pass)} (원천 기재 금액 · 판매 여부·자격 조건은 현장 확인)</p>` : ""}
           ${l.note ? `<p>원천 특기사항: “${esc(l.note)}”</p>` : ""}
@@ -700,7 +710,7 @@ details.more[open] > summary::after { content: "▴"; }
     el.innerHTML = `<div class="row-h"><h2>나란히 비교 (${cmp.length}/${CMP_MAX})</h2><button type="button" class="linkbtn" data-cmpclear>비우기</button></div>
       ${cmpMsg ? `<p class="note" role="status">${esc(cmpMsg)}</p>` : ""}
       ${cmp.length < 2 ? `<p class="center" style="margin:0">한 곳 더 담으면 비교표가 나타납니다.</p>` : ""}
-      <div class="tbl"><table><caption class="sr">선택한 주차장 비교 (${esc(PS.formatKst(lastP.start))} ~ ${esc(PS.formatKst(lastP.end))})</caption>
+      <div class="tbl" tabindex="0" role="region" aria-label="표(가로로 넘길 수 있음)"><table><caption class="sr">선택한 주차장 비교 (${esc(PS.formatKst(lastP.start))} ~ ${esc(PS.formatKst(lastP.end))})</caption>
         <thead><tr><th scope="col"><span class="sr">항목</span></th>${its.map((x) => `<th scope="col">${esc(x.lot.name)} <button type="button" class="linkbtn" data-cmpdel="${x.id}" aria-label="${esc(x.lot.name)} 비교에서 빼기">빼기</button></th>`).join("")}</tr></thead>
         <tbody>${rows.map(([h, f]) => `<tr><th scope="row">${h}</th>${its.map((x) => `<td>${f(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
       <p class="center" style="margin:0">요금 값 경고가 있는 시설은 최저 표시에서 제외합니다. 비교 목록은 이 페이지를 닫으면 사라집니다.</p>`;
