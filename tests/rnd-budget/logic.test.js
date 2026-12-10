@@ -172,7 +172,7 @@ test('위탁연구개발비 40%·기존 인력 현금·장비 3천만 원 안내
   r = RB.calcBudget(base({ items: { material: { cash: 100000 }, outsource: { cash: 40000 } } }));
   assert.doesNotMatch(lv(r, 'error'), /위탁/);
   r = RB.calcBudget(base({ people: [{ name: '김', salary: 50000, months: 12, rate: 50, kind: 'existingCash' }], items: { equipment: { cash: 30000 } } }));
-  assert.match(lv(r, 'warn'), /김: 기존 인력 인건비는 원칙적으로 현물/);
+  assert.match(lv(r, 'warn'), /김: 인건비 현금 계상은 신규 채용 인력 등/);
   assert.match(lv(r, 'warn'), /3천만 원 이상 장비/);
   assert.equal(r.rows.find((x) => x.key === 'personnel').cash, 25000); // 현금으로 집계
   // 이전 저장값(inkind:true) 호환
@@ -320,4 +320,150 @@ test('[회귀] 엑셀: 제어문자 제거·시트명 따옴표·집행 기간 �
   assert.match(files['xl/workbook.xml'], /name="1\.ABC"/);
   const ex = unzip(RB.buildExecXlsx(RB.normalizeProject(RB.EXAMPLES.ok.state), 0, 0, '2026-11-14'));
   assert.match(ex['xl/worksheets/sheet2.xml'], /12개월/);
+});
+
+test('[사용자 검토] 단위 착오 경고·÷1,000 고치기', () => {
+  const sh = { ruleset: 'sme', gov: '300000000', people: [{ name: 'A', salary: '60000000', months: 12, rate: 30, kind: 'existing' }], items: {} };
+  const r = RB.calcBudget(sh);
+  assert.ok(r.checks.some((c) => c.code === 'unit-gov' && c.msg.includes('3,000억 원')));
+  assert.ok(r.checks.some((c) => c.code === 'unit-salary'));
+  const fx = RB.suggestFixes(sh);
+  const s2 = RB.applyFix(RB.applyFix(sh, fx.find((f) => f.code === 'unit-gov')), fx.find((f) => f.code === 'unit-salary'));
+  assert.equal(s2.gov, '300000'); assert.equal(s2.people[0].salary, '60000');
+  assert.ok(!RB.calcBudget({ ruleset: 'sme', gov: '9999999', items: {} }).checks.some((c) => c.code === 'unit-gov'));
+});
+
+test('[사용자 검토] 참여개월 12 초과·참여율 1 미만 주의', () => {
+  const r = RB.calcBudget({ ruleset: 'sme', gov: '100000', people: [{ name: 'A', salary: '60000', months: 14, rate: 0.3, kind: 'existing' }], items: { material: { cash: '140000' } } });
+  assert.ok(r.checks.some((c) => c.level === 'warn' && c.msg.includes('12개월로 계산')));
+  assert.ok(r.checks.some((c) => c.level === 'warn' && c.msg.includes('0.3이 아니라 30')));
+});
+
+test('[사용자 검토] 비영리: 정부출연금 초과 편성 안내(직접비 상한 제시)', () => {
+  const over = RB.calcBudget({ ruleset: 'univ', gov: '105000', people: [], items: { material: { cash: '105000' } } });
+  const c = over.checks.find((x) => x.code === 'np-over');
+  assert.ok(c && c.level === 'warn' && c.msg.includes('100,000천원으로 편성'));
+  const fit = RB.calcBudget({ ruleset: 'univ', gov: '105000', people: [], items: { material: { cash: '100000' } } });
+  assert.equal(fit.total.total, 105000); assert.ok(!fit.checks.some((x) => x.code === 'np-over'));
+});
+
+test('[사용자 검토] 집행: 종료일<시작일 오류·기간만큼 월 표시·시작일 변경 시 월별 금액 이동', () => {
+  const p = RB.normalizeProject(RB.EXAMPLES.ok.state);
+  p.insts[0].data[0].exec = { start: '2026-04-01', end: '2026-03-01' };
+  const bad = RB.calcExecution(p, 0, 0, '2026-11-16', '2027-12-31');
+  assert.ok(bad.checks.some((c) => c.level === 'error' && c.msg.includes('빠릅니다'))); assert.equal(bad.schedule.length, 0);
+  p.insts[0].data[0].exec = { start: '2026-04-01', end: '2026-12-31' };
+  assert.equal(RB.calcExecution(p, 0, 0, '2026-11-16').nMonths, 9);
+  const fw = RB.shiftMonthly({ a: [10, 20, 30] }, '2026-04-01', '2026-05-15');
+  assert.deepEqual(fw.monthly.a.slice(0, 3), [20, 30, '']); assert.equal(fw.dropped, 10);
+  const bw = RB.shiftMonthly({ a: [10, 20, 30] }, '2026-04-01', '2026-02-01');
+  assert.deepEqual(bw.monthly.a.slice(0, 5), ['', '', 10, 20, 30]); assert.equal(bw.dropped, 0);
+});
+
+test('[사용자 검토] 엑셀: 점검 결과 시트 포함·도우미 학생인건비(비영리)', () => {
+  const files = unzip(RB.buildXlsx(RB.normalizeProject(RB.EXAMPLES.error.state)));
+  assert.match(files['xl/workbook.xml'], /name="점검 결과"/);
+  const d = RB.draftBudget({ ruleset: 'univ', gov: '200000', existing: { count: 2, salary: '60000', rate: 30 }, student: '30000' });
+  assert.equal(d.sheet.items.student.cash, '30000');
+  assert.ok(d.sheet.people.every((p) => p.kind === 'new'));
+});
+
+test('[연차·공동기관 공개] 빈 연차 안내·비영리 반올림 1천원 차이는 안내로', () => {
+  const p = RB.normalizeProject({ v: 2, years: 3, insts: [{ name: 'A', role: 'lead', ruleset: 'sme', data: [{ gov: '300000', people: [], items: { material: { cash: '400000' } } }] }] });
+  const P = RB.calcProject(p);
+  assert.equal(P.empty.length, 2);
+  assert.ok(P.checks.some((c) => c.code === 'empty' && c.msg.includes('A 2차년도')));
+  assert.ok(!P.checks.some((c) => c.level === 'ok'));
+  assert.equal(RB.calcProject(RB.normalizeProject(RB.EXAMPLES.ok.state)).empty.length, 0);
+  assert.equal(RB.calcProject(RB.normalizeProject({})).checks.length, 0);
+  const r = RB.calcBudget({ ruleset: 'nonprofit', gov: '100000', people: [], items: { material: { cash: '85471' } } }); // 간접비 17%: 85,470 → 99,999 / 85,471 → 100,001 (정확히 맞출 수 없음)
+  assert.equal(r.total.total, 100001);
+  assert.ok(r.checks.some((c) => c.code === 'np-round' && c.level === 'info'));
+  assert.ok(!r.checks.some((c) => c.level === 'error' || c.level === 'warn'));
+});
+
+test('[세부 비목] 세부 합계가 비목 금액이 되고, 현물은 허용 세목만 인정', () => {
+  const st = { ruleset: 'sme', gov: '300000', people: [], items: {
+    equipment: { cash: '999', inkind: '999', sub: [{ t: 'buy', name: '분석기', cash: '120000', inkind: '5000' }, { t: 'rent', cash: '10000', inkind: '777' }] },
+    activity: { sub: [{ t: 'expert', cash: '50000' }, { t: 'techin', cash: '10000', inkind: '20000' }, { t: 'travel', cash: '5000', inkind: '9' }] },
+    material: { cash: '200000' } } };
+  const r = RB.calcBudget(st), row = (k) => r.rows.find((x) => x.key === k);
+  assert.deepEqual([row('equipment').cash, row('equipment').inkind], [130000, 5000]);
+  assert.deepEqual([row('activity').cash, row('activity').inkind], [65000, 20000]);
+  assert.equal(row('material').cash, 200000);
+  assert.ok(r.checks.some((c) => c.level === 'warn' && c.msg.includes('‘분석기’') && c.msg.includes('1억 원 이상')));
+  assert.ok(r.checks.some((c) => c.level === 'ok' && c.msg.includes('외부 전문기술 활용비 80,000천원')));
+});
+
+test('[세부 비목] 외부 전문기술 활용비 직접비 40% 초과 오류·세목 미선택 주의', () => {
+  const r = RB.calcBudget({ ruleset: 'sme', gov: '300000', people: [], items: { activity: { sub: [{ t: 'expert', cash: '200000' }, { t: '', cash: '1000' }] }, material: { cash: '250000' } } });
+  assert.ok(r.checks.some((c) => c.code === 'exttech' && c.level === 'error' && c.basis.includes('제25조')));
+  assert.ok(r.checks.some((c) => c.level === 'warn' && c.msg.includes('세목을 고르지 않은')));
+});
+
+test('[세부 비목] 자동 고치기는 세부 행을 조정·저장값 정리·엑셀 세부 내역 시트', () => {
+  const st = { ruleset: 'sme', gov: '300000', people: [], items: { material: { sub: [{ t: 'buy', cash: '50000' }, { t: 'make', cash: '10000' }] } } };
+  const a = RB.autoFix(st);
+  assert.equal(a.remaining, 0);
+  assert.ok(RB.int(a.sheet.items.material.sub[0].cash) > 50000); assert.equal(a.sheet.items.material.sub[1].cash, '10000');
+  const v = { sub: [{ t: 'buy', cash: '300' }, { t: 'make', cash: '200' }] };
+  RB.setItemTotal('material', v, 'cash', 250); assert.deepEqual(v.sub.map((x) => x.cash), ['250', '0']);
+  const p = RB.normalizeProject({ v: 2, years: 1, insts: [{ name: 'A', role: 'lead', ruleset: 'sme', data: [{ gov: '100000', items: { material: { sub: [null, { t: 'zz', cash: '5' }, { t: 'buy', name: 'x'.repeat(99), cash: '140000' }] }, allowance: { sub: [{ t: 'x' }] }, equipment: { sub: 'bad' } } }] }] });
+  const it = p.insts[0].data[0].items;
+  assert.equal(it.material.sub.length, 2); assert.equal(it.material.sub[0].t, ''); assert.equal(it.material.sub[1].name.length, 40);
+  assert.equal(it.allowance.sub, undefined); assert.equal(it.equipment.sub, undefined);
+  assert.doesNotThrow(() => RB.calcProject(p));
+  const files = unzip(RB.buildXlsx(p));
+  assert.match(files['xl/workbook.xml'], /name="세부 내역"/);
+  assert.doesNotMatch(unzip(RB.buildXlsx(RB.normalizeProject(RB.EXAMPLES.ok.state)))['xl/workbook.xml'], /세부 내역/);
+});
+
+test('[참여기관만 편성] 주관기관이 없어도 경고 없음, 2곳 이상일 때만 안내', () => {
+  const solo = RB.normalizeProject({ v: 2, years: 1, insts: [{ name: '공동기관 1', role: 'joint', ruleset: 'sme', data: [{ gov: '300000', people: [], items: { material: { cash: '400000' } } }] }] });
+  const P = RB.calcProject(solo);
+  assert.ok(!P.checks.some((c) => /주관연구개발기관/.test(c.msg)));
+  assert.ok(P.checks.some((c) => c.level === 'ok'));
+  assert.doesNotThrow(() => RB.buildXlsx(solo));
+  const two = JSON.parse(JSON.stringify(RB.EXAMPLES.ok.state)); two.insts[0].role = 'joint';
+  assert.ok(!RB.calcProject(two).checks.some((c) => /주관연구개발기관/.test(c.msg)));
+});
+
+test('[엑셀 다시 불러오기] 숨김 시트에 편성 데이터 저장 → 그대로 복원, 다른 엑셀은 null', async () => {
+  const RBN = require('../../rnd-budget/notice.js');
+  const p = RB.normalizeProject(RB.EXAMPLES.ok.state);
+  p.title = '한글·"따옴표"·<태그> & 이모지 없음'; p.insts[0].data[0].items.activity = { sub: [{ t: 'expert', name: '자문', cash: '3000', inkind: '' }] };
+  const bytes = RB.buildXlsx(p, { savedAt: '2026-11-17T00:00:00.000Z' });
+  const files = unzip(bytes);
+  assert.match(files['xl/workbook.xml'], /name="_rndbudget"[^>]*state="veryHidden"/);
+  const obj = RB.parseDataCells(await RBN.readXlsxDataCells(bytes, RB.DATA_SHEET));
+  assert.equal(obj.savedAt, '2026-11-17T00:00:00.000Z');
+  assert.deepEqual(obj.project, p);
+  assert.equal(await RBN.readXlsxDataCells(RB.buildExecXlsx(p, 0, 0, '2026-11-17'), RB.DATA_SHEET), null); // 집행 현황 엑셀에는 없음
+  assert.equal(RB.parseDataCells(['다른 값', '', 'xxxx']), null);
+  assert.equal(RB.parseDataCells([RB.DATA_MAGIC, '', '!!!!깨진값']), null);
+  const big = new Uint8Array(70001).map((_, i) => (i * 31) % 256);
+  assert.deepEqual([...RB.b64decode(RB.b64encode(big))], [...big]);
+});
+
+test('[노출] FAQ 구조화 데이터(JSON-LD)가 화면의 질문과 일치(tools/rnd_faq_jsonld.py 실행 여부)', () => {
+  const html = require('fs').readFileSync(require('path').join(__dirname, '../../rnd-budget/index.html'), 'utf8');
+  const ld = JSON.parse(html.match(/<script type="application\/ld\+json" id="faqLd">([\s\S]*?)<\/script>/)[1]);
+  const qs = [...html.matchAll(/<details data-cat="[^"]*"[^>]*><summary>([\s\S]*?)<\/summary>/g)].map((m) => m[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim());
+  assert.equal(ld['@type'], 'FAQPage');
+  assert.equal(ld.mainEntity.length, qs.length);
+  assert.deepEqual(ld.mainEntity.map((q) => q.name), qs);
+  assert.ok(ld.mainEntity.every((q) => q.acceptedAnswer.text.length > 20));
+});
+
+test('[부처 프리셋] 원문 확인된 차이만 비율 변경, 나머지는 법령 기준', () => {
+  assert.deepEqual(RB.ministryRates('motie2', 'sme'), { govMaxPct: 67, cashMinPct: 10 });
+  assert.deepEqual(RB.ministryRates('motie2', 'large'), { govMaxPct: 33, cashMinPct: 15 });
+  assert.deepEqual(RB.ministryRates('ictv', 'midL'), { govMaxPct: 70, cashMinPct: 6.5 });
+  for (const k of ['common', 'motie1', 'mss', 'msit', 'ict']) assert.equal(RB.ministryRates(k, 'sme'), null, k);
+  assert.equal(RB.ministryRates('motie2', 'univ'), null); assert.equal(RB.ministryRates('ictv', 'large'), null); assert.equal(RB.ministryRates('없는값', 'sme'), null);
+  for (const m of Object.values(RB.MINISTRIES)) assert.ok(m.label && Array.isArray(m.notes) && (m === RB.MINISTRIES.common || /\d{4}\.\d{1,2}\.\d{1,2}\./.test(m.src)), m.label);
+  const r = RB.calcBudget({ ruleset: 'custom', govMaxPct: 67, cashMinPct: 10, gov: '300000', people: [], items: { material: { cash: '400000' } } });
+  assert.equal(r.funding.total, 447762);
+  const p = RB.normalizeProject({ v: 2, years: 1, insts: [{ name: 'A', role: 'lead', ruleset: 'sme', ministry: 'zzz', data: [{}] }] });
+  assert.equal(p.insts[0].ministry, undefined);
 });
