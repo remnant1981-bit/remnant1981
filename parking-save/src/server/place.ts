@@ -2,17 +2,22 @@
 // 정식 지오코딩이 아니다 — 건물·상호는 못 찾고, 동·도로명·시설명처럼 주차장 주소에 나오는 말만 찾는다. 화면에 '주차장 주소 기준 대략 위치'로 표시.
 // 여러 지역에 같은 이름이 있으면 일치가 가장 많은 시·군·구를 고르고, 다른 후보 지역을 함께 알려 준다(임의로 하나를 정답처럼 보이지 않게).
 import type { Db } from "./db";
+import { findLandmark } from "@/domain/landmarks";
 import { regionOf } from "@/domain/region";
 import { NON_PRODUCTION_SOURCES, mockEnabled } from "./mock";
 
 export interface ResolvedPlace { lat: number; lng: number; label: string; region: string; matches: number; otherRegions: string[] }
 export const PLACE_MIN_LEN = 2;
 const esc = (s: string) => s.replace(/[\\%_]/g, (c) => "\\" + c);
+/** 행정구역 끝 글자(동·읍·면·리·가)를 뗀 말. 두 글자 이상 남을 때만 */
+export const stripUnit = (t: string) => { const m = /^(.{2,}?)(\d+)?(동|읍|면|리|가)$/.exec(t); return m ? m[1] : t; };
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
 
 export async function resolveDestination(db: Db, text: string): Promise<ResolvedPlace | null> {
   const tokens = text.trim().split(/\s+/).filter(Boolean).slice(0, 4);
   if (tokens.length === 0 || tokens.join("").length < PLACE_MIN_LEN || tokens.join(" ").length > 100) return null;
+  const lm = findLandmark(text); // 주요 장소는 이름이 같은 다른 지역보다 먼저(landmarks.ts 설명 참고)
+  if (lm) return { lat: lm.lat, lng: lm.lng, label: text.trim().replace(/\s+/g, " "), region: "", matches: 0, otherRegions: [] };
   const excluded = mockEnabled() ? [] : NON_PRODUCTION_SOURCES;
   const cond = tokens.map(() => "(name LIKE ? ESCAPE '\\' OR road_address LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\')").join(" AND ");
   const args: Array<string | number> = tokens.flatMap((t) => { const p = `%${esc(t)}%`; return [p, p, p]; });
@@ -20,7 +25,11 @@ export async function resolveDestination(db: Db, text: string): Promise<Resolved
     `SELECT latitude, longitude, road_address, address FROM parking_lots
      WHERE data_status NOT LIKE 'EXCLUDED%' AND latitude IS NOT NULL AND longitude IS NOT NULL AND ${cond}
      ${excluded.length ? `AND source_name NOT IN (${excluded.map(() => "?").join(",")})` : ""} LIMIT 2000`, [...args, ...excluded]);
-  if (rows.length === 0) return null;
+  if (rows.length === 0) {
+    // 원천 주소가 도로명 위주라 '역삼동'처럼 동·읍·면 이름으로는 안 잡히는 경우가 많음 → 끝 글자를 떼고 한 번 더(역삼동 → 역삼)
+    const loose = tokens.map(stripUnit);
+    return loose.some((t, i) => t !== tokens[i]) ? (async () => { const r = await resolveDestination(db, loose.join(" ")); return r ? { ...r, label: text.trim().replace(/\s+/g, " ") } : null; })() : null;
+  }
   const groups = new Map<string, typeof rows>();
   for (const r of rows) {
     const g = regionOf(r.road_address) ?? regionOf(r.address);
