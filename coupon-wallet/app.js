@@ -14,6 +14,8 @@ const $ = (s, r = document) => r.querySelector(s);
 const field = (f, n) => f.elements.namedItem(n);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const upsert = (arr, rec) => { const i = arr.findIndex(x => x.id === rec.id); i >= 0 ? (arr[i] = rec) : arr.push(rec); };
+// 화면 상태에는 사진을 두지 않음(사진은 별도 저장소에서 필요할 때만 읽음)
+const lean = rec => { const { image, ...o } = rec; return o; };
 const without = (rec, ...keys) => { const o = { ...rec }; keys.forEach(k => delete o[k]); return o; };
 
 function toast(msg, action) {
@@ -88,10 +90,13 @@ function render() {
   });
   $('#title').textContent = { home: '홈', coupons: '쿠폰', loyalty: '적립' }[ui.tab];
   $('#view').innerHTML = { home: renderHome, coupons: renderCoupons, loyalty: renderLoyalty }[ui.tab](T);
-  const used = [...state.coupons, ...state.loyalty].map(x => x.brand);
-  $('#brands').innerHTML = [...new Set([...used, ...DEFAULT_BRANDS])].map(b => `<option value="${esc(b)}">`).join('');
-  fitStats();
+  // 브랜드 자동완성 목록은 구성이 바뀔 때만 다시 만듦
+  const brands = [...new Set([...state.coupons.map(x => x.brand), ...state.loyalty.map(x => x.brand), ...DEFAULT_BRANDS])];
+  const key = brands.join('\u0001');
+  if (key !== brandsKey) { brandsKey = key; $('#brands').innerHTML = brands.map(b => `<option value="${esc(b)}">`).join(''); }
+  if (ui.tab === 'home') fitStats();
 }
+let brandsKey = '';
 
 // 통계 카드의 금액이 폰트·화면 폭과 관계없이 카드 안에 들어오도록 글자 크기를 줄여 맞춤
 function fitStats() {
@@ -109,7 +114,7 @@ function couponItem(c, T) {
   const badge = st === 'used' ? '<span class="badge mute">사용 완료</span>'
     : st === 'expired' ? '<span class="badge bad">만료</span>'
     : `<span class="badge ${CW.ddayClass(d)}">${CW.ddayLabel(d)}</span>`;
-  const meta = [c.expires ? `~${c.expires}` : '', c.value ? CW.won(c.value) : '', c.image ? '🖼' : ''].filter(Boolean).join(' · ');
+  const meta = [c.expires ? `~${c.expires}` : '', c.value ? CW.won(c.value) : '', c.hasImage ? '🖼' : ''].filter(Boolean).join(' · ');
   return `<div class="item" role="button" tabindex="0" data-action="detail" data-id="${esc(c.id)}">
     <div class="l1"><div><div class="brand">${esc(c.brand)}</div><div class="name">${esc(c.title)}</div></div>${badge}</div>
     ${meta ? `<div class="meta">${esc(meta)}</div>` : ''}</div>`;
@@ -145,8 +150,13 @@ function renderHome(T) {
         <li>설정(⋯)에서 알림 허용과 백업을 켜 두기</li></ol></div>`;
   }
   const s = CW.stats(state, T);
-  const soon = state.coupons.filter(c => CW.couponStatus(c, T) === 'active' && CW.daysLeft(c, T) !== null && CW.daysLeft(c, T) <= 7)
-    .sort((a, b) => a.expires.localeCompare(b.expires));
+  const soon = [];
+  for (const c of state.coupons) {
+    if (CW.couponStatus(c, T) !== 'active') continue;
+    const d = CW.daysLeft(c, T);
+    if (d !== null && d <= 7) soon.push(c);
+  }
+  soon.sort((a, b) => a.expires.localeCompare(b.expires));
   const goals = state.loyalty.filter(l => CW.loyaltyState(l, T) === 'active').sort(byDeadline);
   const sub = [`누적 절약 ${CW.won(s.total)}`, s.rate === null ? '' : `사용률 ${s.rate}%`].filter(Boolean).join(' · ');
   return `
@@ -176,8 +186,9 @@ function couponListHTML(T) {
 function renderCoupons(T) {
   const brands = [...new Set(state.coupons.map(c => c.brand))].sort((a, b) => a.localeCompare(b, 'ko'));
   if (ui.brand && !brands.includes(ui.brand)) ui.brand = '';
-  const scope = state.coupons.filter(c => !ui.brand || c.brand === ui.brand);
-  const n = st => scope.filter(c => CW.couponStatus(c, T) === st).length;
+  const cnt = { active: 0, used: 0, expired: 0 };
+  for (const c of state.coupons) if (!ui.brand || c.brand === ui.brand) cnt[CW.couponStatus(c, T)]++;
+  const n = st => cnt[st];
   const chip = (v, label, on, act) => `<button type="button" class="${on ? 'on' : ''}" data-action="${act}" data-v="${esc(v)}">${esc(label)}</button>`;
   return `
     <input class="search" id="q" type="search" placeholder="브랜드·혜택·번호 검색" value="${esc(ui.q)}" aria-label="쿠폰 검색" autocomplete="off">
@@ -242,9 +253,14 @@ function openCoupon(c) {
   field(f, 'expires').value = c ? c.expires : '';
   field(f, 'code').value = c ? c.code : '';
   field(f, 'memo').value = c ? c.memo : '';
-  showPreview(c ? c.image : '');
+  showPreview('');
+  const token = ++formToken;
+  if (c && c.hasImage) {
+    CWStore.getImage(c.id).then(img => { if (token === formToken && pendingImage === undefined) showPreview(img); }).catch(() => {});
+  }
   openDlg($('#dlg-coupon'));
 }
+let formToken = 0;
 function openLoyalty(l) {
   const f = $('#form-loyalty');
   f.reset(); formError('loyalty-error');
@@ -272,7 +288,7 @@ function openDetail(id) {
     <div class="brand">${esc(c.brand)}</div>
     <h3>${esc(c.title)}</h3>
     <div class="meta">${esc(meta)}</div>
-    ${c.image ? `<div class="code-img"><img src="${esc(c.image)}" alt="바코드"></div>` : ''}
+    ${c.hasImage ? '<div class="code-img" id="detail-img"></div>' : ''}
     ${c.code ? `<div class="code-text">${esc(c.code)}</div>` : ''}
     ${c.memo ? `<p class="hint">${esc(c.memo)}</p>` : ''}
     <div class="row">
@@ -283,18 +299,28 @@ function openDetail(id) {
         : `<button type="button" class="primary" data-action="use" data-id="${esc(c.id)}">사용 완료</button>`}
     </div>
     <div class="row"><button type="button" class="ghost" data-action="close-dialog">닫기</button></div>`;
+  $('#detail').dataset.id = id;
+  if (c.hasImage) {
+    CWStore.getImage(id).then(img => {
+      const box = $('#detail-img');
+      if (!box || $('#detail').dataset.id !== id) return;
+      if (img) box.innerHTML = `<img src="${esc(img)}" alt="바코드">`; else box.remove(); // 사진이 없으면 빈 자리를 남기지 않음
+    }).catch(() => {});
+  }
   openDlg($('#dlg-detail'));
-  if (st === 'active' && (c.image || c.code)) lockScreen(); // 매장 스캔 중 화면 꺼짐 방지
+  if (st === 'active' && (c.hasImage || c.code)) lockScreen(); // 매장 스캔 중 화면 꺼짐 방지
 }
 
 /* ========== 저장 동작 ========== */
 async function removeCoupon(id) {
   const c = state.coupons.find(x => x.id === id);
-  if (!c || !(await save(() => CWStore.remove('coupons', id)))) return;
+  if (!c) return;
+  const img = c.hasImage ? await CWStore.getImage(id).catch(() => '') : ''; // 실행 취소 때 되살릴 사진
+  if (!(await save(() => CWStore.remove('coupons', id)))) return;
   state.coupons = state.coupons.filter(x => x.id !== id);
   closeAll(); render();
   toast('삭제함', { label: '실행 취소', fn: async () => {
-    if (await save(() => CWStore.put('coupons', c))) { state.coupons.push(c); render(); }
+    if (await save(() => CWStore.put('coupons', { ...c, image: img }))) { state.coupons.push(c); render(); }
   } });
 }
 async function removeLoyalty(id) {
@@ -326,13 +352,15 @@ async function addSamples() {
     putCoupons: coupons, putLoyalty: loyalty
   }));
   if (!ok) { await reload(); render(); return; }
-  state.coupons = [...state.coupons.filter(x => !x.sample), ...coupons];
+  state.coupons = [...state.coupons.filter(x => !x.sample), ...coupons.map(lean)];
   state.loyalty = [...state.loyalty.filter(x => !x.sample), ...loyalty];
   closeAll(); render(); toast('샘플을 넣음 (다시 누르면 샘플만 교체됨)');
 }
 
-function exportData() {
-  const payload = { app: 'coupon-wallet', version: CW.VERSION, exportedAt: new Date().toISOString(), coupons: state.coupons, loyalty: state.loyalty };
+async function exportData() {
+  let data;
+  try { data = await CWStore.exportAll(); } catch (e) { console.error(e); return toast('백업 파일을 만들지 못함'); }
+  const payload = { app: 'coupon-wallet', version: CW.VERSION, exportedAt: new Date().toISOString(), coupons: data.coupons, loyalty: data.loyalty };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: 'application/json' }));
   a.download = `coupon-wallet-${CW.today()}.json`;
@@ -398,7 +426,7 @@ async function runScan(file) {
     const dataUrl = await readImage(file);
     if (seq !== scanSeq) return;
     pendingImage = dataUrl; showPreview(dataUrl);
-    const [apiKey, model] = await Promise.all([CWStore.getMeta('apiKey'), CWStore.getMeta('model')]);
+    const { apiKey, model } = await CWStore.getMetas(['apiKey', 'model']);
     const r = await CWScan.run({ file, dataUrl, apiKey: apiKey || '', model: model || CW.DEFAULT_SCAN_MODEL, signal: scanAbort.signal });
     if (seq !== scanSeq) return; // 팝업이 닫혔거나 새 인식이 시작됨
     applyScan(f, r);
@@ -412,7 +440,7 @@ async function runScan(file) {
 // 비동기 읽기 결과가 사용자가 입력 중인 값을 덮어쓰는 경합을 원천 차단함
 const scanCfg = { model: CW.DEFAULT_SCAN_MODEL, tail: '' };
 async function loadScanCfg() {
-  const [key, model] = await Promise.all([CWStore.getMeta('apiKey'), CWStore.getMeta('model')]);
+  const { apiKey: key, model } = await CWStore.getMetas(['apiKey', 'model']);
   scanCfg.model = CW.SCAN_MODELS.some(m => m.id === model) ? model : CW.DEFAULT_SCAN_MODEL;
   scanCfg.tail = key ? String(key).slice(-4) : '';
 }
@@ -532,6 +560,7 @@ function queuePushSync() {
 
 // draft: 켜기에 실패해도 사용자가 입력한 주소·코드·시각을 그대로 두기 위한 값
 async function pushAction(fn, okMsg, draft) {
+  if (draft) Object.assign(pushCfg, draft); // 처리 중에도 입력한 값이 화면에서 지워지지 않게 먼저 반영
   pushCfg.busy = true; renderPushState();
   try { await fn(); if (okMsg) toast(okMsg); }
   catch (e) { toast(e.message || '서버 푸시 설정에 실패함'); }
@@ -545,7 +574,7 @@ async function pushAction(fn, okMsg, draft) {
 /* ========== 알림 / 설정 정보 ========== */
 async function maybeNotify() {
   if (!('serviceWorker' in navigator)) return;
-  try { await CWStore.checkAndNotify(await navigator.serviceWorker.ready); } catch (e) { /* 알림 실패는 무시 */ }
+  try { await CWStore.checkAndNotify(await navigator.serviceWorker.ready, state); } catch (e) { /* 알림 실패는 무시 */ }
 }
 async function registerPeriodic() {
   try {
@@ -584,7 +613,7 @@ document.addEventListener('click', async e => {
     case 'add': ui.tab === 'loyalty' ? openLoyalty() : openCoupon(); break;
     case 'add-coupon': openCoupon(); break;
     case 'close-dialog': el.closest('dialog').close(); break;
-    case 'open-settings': openDlg($('#dlg-settings')); renderKeyState(); renderPushState(); refreshSettings(); break;
+    case 'open-settings': openDlg($('#dlg-settings')); await cfgReady; renderKeyState(); renderPushState(); refreshSettings(); break;
     case 'detail': openDetail(id); break;
     case 'edit-coupon': { const c = state.coupons.find(x => x.id === id); closeAll(); openCoupon(c); break; }
     case 'edit-loyalty': openLoyalty(state.loyalty.find(x => x.id === id)); break;
@@ -699,13 +728,13 @@ $('#form-coupon').addEventListener('submit', async e => {
     ...(existing || {}), id: existing ? existing.id : CW.uid(),
     brand, title, value: field(f, 'value').value, expires: field(f, 'expires').value,
     code: field(f, 'code').value, memo: field(f, 'memo').value,
-    image: pendingImage === undefined ? (existing ? existing.image : '') : (pendingImage || '')
+    ...(pendingImage !== undefined ? { image: pendingImage || '' } : {}) // 사진을 건드리지 않았으면 저장소의 사진은 그대로
   });
   if (!rec) return formError('coupon-error', '입력값을 확인해 주세요');
   // 실패하면 팝업을 닫지 않아 입력 내용을 유지함
   if (!(await save(() => CWStore.put('coupons', rec)))) return;
   const dup = rec.code && state.coupons.some(c => c.id !== rec.id && c.brand === rec.brand && c.code === rec.code);
-  upsert(state.coupons, rec);
+  upsert(state.coupons, lean(rec));
   ui.tab = 'coupons'; ui.status = CW.couponStatus(rec); ui.brand = ''; ui.q = '';
   if (shareActive) shareSaved = true;
   closeAll(); render();
@@ -771,14 +800,21 @@ async function migrateLegacy() {
   } catch (e) { console.error('migration failed', e); }
 }
 
+let cfgReady = Promise.resolve();
+
+// 서비스워커가 새 버전 파일을 모두 받아 두면 알려 줌. 누르지 않아도 다음 실행부터 새 버전이 적용됨
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data && e.data.type === 'update-ready') toast('새 버전이 준비됨', { label: '지금 적용', fn: () => location.reload() });
+  });
+}
+
 async function init() {
   if (history.state && history.state.dlg) history.replaceState(null, ''); // 새로고침 후 남은 팝업 기록 정리
   try {
     await CWStore.open();
     await migrateLegacy();
     await reload();
-    await loadScanCfg();
-    await loadPushCfg();
   } catch (e) {
     console.error(e);
     toast('이 브라우저에서는 데이터를 저장할 수 없음 (사생활 보호 모드인지 확인)');
@@ -788,8 +824,10 @@ async function init() {
   render();
   if (p.get('add') === 'coupon') openCoupon();
   if (p.has('add') || p.has('tab') || p.has('share')) history.replaceState(history.state, '', location.pathname);
+  // 설정값(인식 키·푸시)은 첫 화면에 필요 없으므로 화면을 그린 뒤에 읽음
+  cfgReady = Promise.all([loadScanCfg(), loadPushCfg()]).catch(e => console.error(e));
+  cfgReady.then(queuePushSync);
   if (p.has('share')) await receiveShare(p.get('share')); else resumeShare();
-  queuePushSync();
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* 무시 */ }
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').then(registerPeriodic).catch(() => {});

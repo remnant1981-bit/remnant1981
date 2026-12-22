@@ -7,8 +7,11 @@ const { chromium } = require('playwright');
 
 const ROOT = path.join(__dirname, '..', '..', 'coupon-wallet');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
+const overrides = new Map(); // pathname → { status, body }: 새 버전 배포·서버 오류를 흉내 냄
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
+  const ov = overrides.get(u.pathname);
+  if (ov) { res.writeHead(ov.status, { 'Content-Type': TYPES[path.extname(u.pathname)] || 'text/plain' }); return res.end(ov.body || ''); }
   const file = path.join(ROOT, u.pathname === '/' ? 'index.html' : u.pathname);
   if (!file.startsWith(ROOT) || !fs.existsSync(file)) { res.writeHead(404); return res.end(); }
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
@@ -103,21 +106,25 @@ const ICON = path.join(ROOT, 'icon-192.png');
   check('쿠폰 추가: 목록에 표시 + HTML 이스케이프', (await text('#clist')).includes('테스트<b>브랜드') && await p.locator('#clist b').count() === 0);
   d = await db();
   const added = d.coupons.find(c => c.title === '3천원 할인');
-  check('쿠폰 저장: IndexedDB에 이미지 포함 저장', added && added.image.startsWith('data:image/') && added.code === 'ABCD-1234');
+  const img = id => p.evaluate(i => CWStore.getImage(i), id);
+  check('쿠폰 저장: 사진은 별도 저장소에, 레코드에는 표시만', added && added.hasImage === true && !('image' in added) && (await img(added.id)).startsWith('data:image/') && added.code === 'ABCD-1234');
+  check('화면 상태(메모리)에 사진을 올리지 않음', await p.evaluate(() => state.coupons.every(c => !('image' in c))));
 
   await p.click('#clist .item >> nth=0');
   await p.waitForSelector('#dlg-detail[open]');
-  check('상세: 바코드 이미지·번호 표시', await p.locator('#detail .code-img img').count() === 1 && (await text('#detail .code-text')) === 'ABCD-1234');
+  await p.waitForSelector('#detail .code-img img');
+  check('상세: 바코드 이미지(필요할 때 읽음)·번호 표시', (await p.getAttribute('#detail .code-img img', 'src')).startsWith('data:image/') && (await text('#detail .code-text')) === 'ABCD-1234');
   await p.click('#detail [data-action=edit-coupon]');
   await p.waitForSelector('#dlg-coupon[open]');
-  check('수정 폼: 기존 값 채워짐', await p.inputValue('#form-coupon [name=title]') === '3천원 할인' && await p.inputValue('#form-coupon [name=id]') === added.id);
+  await p.waitForSelector('#img-preview img');
+  check('수정 폼: 기존 값·사진 미리보기 채워짐', await p.inputValue('#form-coupon [name=title]') === '3천원 할인' && await p.inputValue('#form-coupon [name=id]') === added.id);
   await fill('#form-coupon', 'title', '5천원 할인');
   await p.click('#form-coupon [data-action=rm-image]');
   await p.click('#form-coupon button[type=submit]');
   await dlgClosed('#dlg-coupon');
   d = await db();
   const edited = d.coupons.find(c => c.id === added.id);
-  check('수정 저장: 같은 id로 갱신·이미지 삭제 반영', d.coupons.length === 4 && edited.title === '5천원 할인' && edited.image === '');
+  check('수정 저장: 같은 id로 갱신·이미지 삭제 반영', d.coupons.length === 4 && edited.title === '5천원 할인' && edited.hasImage === false && (await img(added.id)) === '');
 
   /* --- 검색 --- */
   await p.fill('#q', '올리브');
@@ -268,7 +275,24 @@ const ICON = path.join(ROOT, 'icon-192.png');
   await p.click('#form-coupon button[type=submit]'); await dlgClosed('#dlg-coupon'); await settle();
   d = await db();
   const scanned = d.coupons.find(c => c.title === '아이스 아메리카노 T');
-  check('인식 결과 저장: 번호·이미지·메모 포함', scanned && scanned.code === '123456789012' && scanned.value === 4700 && scanned.image.startsWith('data:image/') && scanned.memo === '전국 매장 사용');
+  check('인식 결과 저장: 번호·이미지·메모 포함', scanned && scanned.code === '123456789012' && scanned.value === 4700 && (await img(scanned.id)).startsWith('data:image/') && scanned.memo === '전국 매장 사용');
+
+  // 사진을 건드리지 않는 수정은 사진을 그대로 둠 / 삭제 후 실행 취소는 사진까지 되살림
+  const imgBefore = await img(scanned.id);
+  await p.click('#clist .item:has-text("아이스 아메리카노 T")'); await p.waitForSelector('#dlg-detail[open]');
+  await p.click('#detail [data-action=edit-coupon]'); await p.waitForSelector('#img-preview img');
+  await fill('#form-coupon', 'memo', '메모만 수정');
+  await p.click('#form-coupon button[type=submit]'); await dlgClosed('#dlg-coupon'); await settle();
+  d = await db();
+  check('사진을 건드리지 않은 수정: 사진 유지', d.coupons.find(c => c.id === scanned.id).memo === '메모만 수정' && d.coupons.find(c => c.id === scanned.id).hasImage === true && (await img(scanned.id)) === imgBefore);
+  await p.click('#clist .item:has-text("아이스 아메리카노 T")'); await p.waitForSelector('#dlg-detail[open]');
+  await p.click('#detail [data-action=del-coupon]'); await p.waitForSelector('#dlg-confirm[open]'); await p.click('#confirm-ok');
+  await waitAsync(async i => !(await CWStore.loadAll()).coupons.some(c => c.id === i) && (await CWStore.getImage(i)) === '', scanned.id);
+  check('삭제: 사진도 함께 삭제', true);
+  await p.click('#toast [data-action=toast-action]');
+  await waitAsync(async i => (await CWStore.loadAll()).coupons.some(c => c.id === i && c.hasImage), scanned.id);
+  check('삭제 실행 취소: 사진까지 복구', (await img(scanned.id)) === imgBefore);
+  await settle();
 
   await openCouponForm();
   await p.evaluate(() => { window.__barcodes = [{ format: 'code_128', rawValue: '999999999999' }]; });
@@ -431,7 +455,9 @@ const ICON = path.join(ROOT, 'icon-192.png');
   await openSettings();
   await p.fill('#push-server', PUSH_SERVER); await p.fill('#push-code', 'wrong');
   await p.click('[data-action=push-on]');
+  check('서버 푸시: 처리 중에도 입력칸이 비워지지 않음', await p.inputValue('#push-server') === PUSH_SERVER && await p.inputValue('#push-code') === 'wrong');
   await p.waitForFunction(() => document.querySelector('#toast').textContent.includes('등록 코드가 올바르지 않'));
+  await p.waitForFunction(() => !document.querySelector('[data-action=push-on]').disabled);
   check('서버 푸시: 등록 코드가 틀리면 안내하고 입력값 유지, 서버에 등록 안 됨', await p.inputValue('#push-server') === PUSH_SERVER && await p.inputValue('#push-code') === 'wrong' && subs().length === 0 && (await text('#push-state')).includes('꺼짐'));
   pushDown = true;
   await p.fill('#push-code', 'open-sesame'); await p.click('[data-action=push-on]');
@@ -482,7 +508,7 @@ const ICON = path.join(ROOT, 'icon-192.png');
 
   // 보낼 내용이 없을 때: 브라우저 규칙상 알림은 하나 보여야 하므로 조용히 보였다가 닫힘
   await clearNotes();
-  await p.evaluate(async () => { window.__bak = await CWStore.loadAll(); await CWStore.clearAll(); });
+  await p.evaluate(async () => { window.__bak = await CWStore.exportAll(); await CWStore.clearAll(); }); // 사진까지 포함해 백업
   const quiet = deliverPush();
   const sawQuiet = await until(async () => (await notesNow()).some(n => n.body.includes('확인할 항목이 없음')), 3000);
   await quiet;
@@ -517,6 +543,8 @@ const ICON = path.join(ROOT, 'icon-192.png');
   const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-action=export]')]);
   const exported = JSON.parse(fs.readFileSync(await dl.path(), 'utf8'));
   check('백업 내보내기: 구조·버전·개수', exported.app === 'coupon-wallet' && exported.coupons.length === countBefore && exported.version);
+  check('백업 내보내기: 사진을 합쳐서 기존 형식 그대로(image 포함, 내부 표시 hasImage 없음)',
+    exported.coupons.some(c => typeof c.image === 'string' && c.image.startsWith('data:image/')) && exported.coupons.every(c => 'image' in c && !('hasImage' in c)));
   await p.waitForFunction(() => document.querySelector('#backup-state').textContent.includes('0일 전'));
   check('백업 기록 표시', true);
 
@@ -528,7 +556,7 @@ const ICON = path.join(ROOT, 'icon-192.png');
   await p.click('#confirm-ok');
   await waitAsync(async () => (await CWStore.loadAll()).coupons.some(c => c.brand === '가져옴'));
   d = await db();
-  check('가져오기: 병합(기존 유지) + 외부 이미지 URL 제거', d.coupons.length === countBefore + 2 && d.coupons.find(c => c.brand === '외부이미지').image === '');
+  check('가져오기: 병합(기존 유지) + 외부 이미지 URL 제거', d.coupons.length === countBefore + 2 && d.coupons.find(c => c.brand === '외부이미지').hasImage === false && (await img(d.coupons.find(c => c.brand === '외부이미지').id)) === '');
   await p.setInputFiles('#import-file', { name: 'x.json', mimeType: 'application/json', buffer: Buffer.from('{not json') });
   await toastVisible();
   check('가져오기: 깨진 파일은 거부', (await text('#toast')).includes('올바른 백업 파일이 아님'));
@@ -597,7 +625,77 @@ const ICON = path.join(ROOT, 'icon-192.png');
   await p.goto(base + '?tab=loyalty'); await p.waitForSelector('.tabs button.on');
   check('바로가기(?tab=loyalty): 적립 탭', (await text('.tabs button.on')) === '적립');
 
+  /* --- 저장소 v1 → v2 이전 (기존 사용자의 데이터) + 새 버전 갱신 흐름: 별도 브라우저 프로필에서 --- */
+  {
+    const ctx2 = await browser.newContext({ viewport: { width: 390, height: 800 } });
+    const q = await ctx2.newPage();
+    const errs2 = [];
+    q.on('pageerror', e => errs2.push('pageerror: ' + e.message));
+    q.on('console', m => { if (m.type() === 'error') errs2.push('console: ' + m.text()); });
+    // 앱 코드가 돌지 않는 주소에서 v1.4 형식(DB v1, 쿠폰 레코드 안에 사진)의 데이터를 만들어 둠
+    await q.goto(base + 'icon-192.png');
+    await q.evaluate(() => new Promise((res, rej) => {
+      const r = indexedDB.open('coupon-wallet', 1);
+      r.onupgradeneeded = () => { const db = r.result; db.createObjectStore('coupons', { keyPath: 'id' }); db.createObjectStore('loyalty', { keyPath: 'id' }); db.createObjectStore('meta'); };
+      r.onsuccess = () => {
+        const db = r.result, t = db.transaction(['coupons', 'loyalty', 'meta'], 'readwrite');
+        t.objectStore('coupons').put({ id: 'old1', brand: '옛쿠폰', title: '사진 있음', value: 1000, expires: '', code: '111', memo: '', image: 'data:image/png;base64,iVBORw0KGgo=' });
+        t.objectStore('coupons').put({ id: 'old2', brand: '옛쿠폰', title: '사진 없음', value: 0, expires: '', code: '', memo: '', image: '' });
+        t.objectStore('loyalty').put({ id: 'ol1', brand: '옛적립', name: '별', current: 3, target: 10, deadline: '', reward: '', memo: '' });
+        t.objectStore('meta').put('sk-ant-api03-OLDKEY9999', 'apiKey');
+        t.oncomplete = () => { db.close(); res(); }; t.onerror = () => rej(t.error);
+      };
+      r.onerror = () => rej(r.error);
+    }));
+    await q.goto(base); await q.waitForSelector('#view .cards');
+    const m = await q.evaluate(async () => ({ all: await CWStore.loadAll(), i1: await CWStore.getImage('old1'), i2: await CWStore.getImage('old2'), key: await CWStore.getMeta('apiKey') }));
+    const o1 = m.all.coupons.find(c => c.id === 'old1'), o2 = m.all.coupons.find(c => c.id === 'old2');
+    check('v1→v2 이전: 사진을 별도 저장소로 옮기고 레코드에서 제거', o1 && o1.hasImage === true && !('image' in o1) && m.i1 === 'data:image/png;base64,iVBORw0KGgo=' && o2.hasImage === false && !('image' in o2) && m.i2 === '');
+    check('v1→v2 이전: 쿠폰 내용·적립·설정값 보존', o1.title === '사진 있음' && o1.code === '111' && m.all.loyalty.length === 1 && m.all.loyalty[0].current === 3 && m.key === 'sk-ant-api03-OLDKEY9999');
+    await q.click('[data-tab=coupons]'); await q.click('#clist .item:has-text("사진 있음")');
+    await q.waitForSelector('#detail .code-img img');
+    check('v1→v2 이전: 이전된 사진이 상세 화면에 표시', true);
+    await q.keyboard.press('Escape');
+    await q.waitForFunction(() => !document.querySelector('dialog[open]') && !(history.state && history.state.dlg)); // 팝업 닫힘 → history.back() 완료까지
+
+    // 새 버전 갱신: 캐시로 즉시 띄우고, 뒤에서 전부 받은 뒤에만 교체
+    const cdp2 = await ctx2.newCDPSession(q);
+    const restartSW = async () => { await cdp2.send('ServiceWorker.enable'); await cdp2.send('ServiceWorker.stopAllWorkers'); }; // 갱신 확인 간격(1분) 초기화
+    const cachedCss = () => q.evaluate(async () => (await (await caches.open('coupon-wallet-shell')).match('style.css')).text());
+    const servedCss = () => q.evaluate(async () => (await fetch('style.css')).text());
+    await q.evaluate(() => navigator.serviceWorker.ready);
+    await q.reload(); await q.waitForSelector('#view .cards');
+    await q.waitForFunction(() => !!navigator.serviceWorker.controller);
+    check('캐시: 셸 파일이 모두 저장됨', await q.evaluate(async () => { const k = (await (await caches.open('coupon-wallet-shell')).keys()).map(r => new URL(r.url).pathname.split('/').pop()); return ['', 'index.html', 'app.js', 'logic.js', 'store.js', 'scan.js', 'push.js', 'style.css'].every(f => k.includes(f)); }));
+
+    const cssV1 = fs.readFileSync(path.join(ROOT, 'style.css'), 'utf8');
+    // (1) 일부 파일만 받을 수 있는 상태: 아무것도 교체하지 않아야 함(새·옛 파일 섞임 방지)
+    overrides.set('/style.css', { status: 200, body: cssV1 + '\n/* v-next */' });
+    overrides.set('/app.js', { status: 500, body: 'boom' });
+    await restartSW(); await q.reload(); await q.waitForSelector('#view .cards'); await q.waitForTimeout(1200);
+    check('갱신(일부 실패): 캐시를 교체하지 않고 기존 버전으로 정상 동작', !(await cachedCss()).includes('v-next') && !(await servedCss()).includes('v-next') && !(await q.locator('#toast').innerText()).includes('새 버전'));
+    // (2) 전부 받을 수 있는 상태: 이번 실행은 기존 버전으로 즉시 뜨고, 뒤에서 교체 후 안내
+    overrides.delete('/app.js');
+    await restartSW(); await q.reload(); await q.waitForSelector('#view .cards');
+    await q.waitForFunction(() => document.querySelector('#toast').textContent.includes('새 버전이 준비됨'), null, { timeout: 10000 });
+    check('갱신: 뒤에서 새 파일을 모두 받은 뒤 캐시 교체 + 안내', (await cachedCss()).includes('v-next'));
+    await q.click('#toast [data-action=toast-action]');
+    await q.waitForSelector('#view .cards');
+    await q.waitForFunction(async () => (await (await fetch('style.css')).text()).includes('v-next')).catch(() => {});
+    check('갱신: "지금 적용" 후 새 버전 파일로 동작', (await servedCss()).includes('v-next'));
+    overrides.clear();
+    // (3) 서버가 완전히 죽어도(오프라인) 캐시로 뜸
+    overrides.set('/', { status: 503 }); overrides.set('/index.html', { status: 503 }); overrides.set('/app.js', { status: 503 });
+    await restartSW(); await q.reload(); await q.waitForSelector('#view .cards');
+    check('서버 오류 중에도 캐시로 즉시 실행', (await q.evaluate(async () => (await CWStore.loadAll()).coupons.length)) === 2);
+    overrides.clear();
+    const bad2 = errs2.filter(e => !/status of (50[03]|404)/.test(e)); // 의도한 서버 오류와 favicon 404 제외
+    check('이전·갱신 과정에 콘솔 오류 없음', bad2.length === 0, bad2.join(' | '));
+    await ctx2.close();
+  }
+
   const unexpected = errors.filter(e => !e.includes('QuotaExceededError') && !e.includes('status of 401') && !e.includes('net::ERR_FAILED')); // 저장 실패 테스트에서 의도적으로 주입한 오류는 제외
+  check('내장 알림 아이콘이 icon-192.png와 동일', (await p.evaluate(() => CWStore.ICON)) === 'data:image/png;base64,' + fs.readFileSync(ICON).toString('base64'));
   check('콘솔 오류·CSP 위반 없음', unexpected.length === 0, unexpected.join(' | '));
 
   await browser.close(); server.close();

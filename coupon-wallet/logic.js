@@ -2,7 +2,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
 
   /* ---------- 날짜 ---------- */
   const pad = n => String(n).padStart(2, '0');
@@ -106,8 +106,11 @@
     const c = {
       id: str(r.id, 64) || newId(), brand, title,
       value: Math.round(num(r.value)), expires: dateOr(r.expires),
-      code: str(r.code, 120), memo: str(r.memo, 500), image: imageOr(r.image)
+      code: str(r.code, 120), memo: str(r.memo, 500)
     };
+    // 사진은 별도 저장소에 둠. image 키가 있으면 "사진을 이 값으로 바꿈"(빈 값이면 삭제), 없으면 "사진은 그대로"
+    if ('image' in r) { c.image = imageOr(r.image); c.hasImage = !!c.image; }
+    else c.hasImage = r.hasImage === true;
     if (dateOr(r.usedAt)) { c.usedAt = r.usedAt; c.saved = Math.round(num(r.saved)); }
     if (r.sample === true) c.sample = true;
     return c;
