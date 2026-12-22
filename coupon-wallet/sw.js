@@ -1,11 +1,12 @@
 importScripts('logic.js', 'store.js');
 
-const CACHE = `coupon-wallet-${CW.VERSION}`;
+const CACHE = 'coupon-wallet-shell';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'logic.js', 'store.js', 'scan.js', 'push.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
-const NET_TIMEOUT = 3000;
+const REFRESH_GAP = 60000;
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // HTTP 캐시를 거치지 않고 새로 받아 둠
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -15,6 +16,41 @@ self.addEventListener('activate', e => {
       .then(() => self.clients.claim())
   );
 });
+
+// 캐시에 있는 파일을 서버와 비교해, 바뀐 게 있으면 "전부 받은 뒤에" 한꺼번에 교체함(새·옛 파일이 섞이지 않게).
+// 교체가 끝나면 열려 있는 화면에 알림. 화면은 다음 실행(또는 "지금 적용")부터 새 버전을 씀
+let refreshing = null, lastRefresh = 0;
+const sameBytes = (a, b) => {
+  if (a.byteLength !== b.byteLength) return false;
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  return true;
+};
+function refreshShell() {
+  if (refreshing) return refreshing;
+  if (Date.now() - lastRefresh < REFRESH_GAP) return Promise.resolve();
+  refreshing = (async () => {
+    try {
+      const cache = await caches.open(CACHE);
+      const keys = await cache.keys();
+      const fresh = await Promise.all(keys.map(async k => {
+        const res = await fetch(k.url, { cache: 'no-cache' });
+        if (!res.ok || res.type !== 'basic') throw new Error(`refresh ${res.status}`);
+        return [k, res];
+      }));
+      let changed = false;
+      for (const [k, res] of fresh) {
+        const old = await cache.match(k);
+        if (!old || !sameBytes(await res.clone().arrayBuffer(), await old.arrayBuffer())) { changed = true; break; }
+      }
+      if (!changed) return;
+      await Promise.all(fresh.map(([k, res]) => cache.put(k, res)));
+      (await self.clients.matchAll({ type: 'window' })).forEach(c => c.postMessage({ type: 'update-ready' }));
+    } catch (e) { /* 오프라인·일시 오류: 기존 캐시를 그대로 쓰고 다음에 다시 확인 */ }
+    finally { lastRefresh = Date.now(); refreshing = null; }
+  })();
+  return refreshing;
+}
 
 // 공유하기(Web Share Target)로 들어온 사진·글을 IndexedDB에 보관하고 앱으로 넘김 (앱이 열리면 꺼내 씀)
 const SHARE_URL = new URL('share-target', self.registration.scope);
@@ -36,7 +72,7 @@ async function handleShare(req) {
   }
 }
 
-// 네트워크 우선(항상 최신) + 3초 안에 응답이 없거나 오프라인이면 캐시 (느린 망에서 빈 화면 방지)
+// 캐시 우선: 저장된 파일로 즉시 띄우고(망 상태와 무관), 화면을 열 때마다 뒤에서 새 버전을 확인함
 self.addEventListener('fetch', e => {
   const req = e.request;
   const url = new URL(req.url);
@@ -49,19 +85,16 @@ self.addEventListener('fetch', e => {
   if (!CW.isOwnPath(url.pathname, new URL(self.registration.scope).pathname)) return;
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    try {
-      const res = await Promise.race([
-        fetch(req),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), NET_TIMEOUT))
-      ]);
-      if (res && res.ok && res.type === 'basic') cache.put(req, res.clone());
-      return res;
-    } catch (err) {
-      const hit = await cache.match(req, { ignoreSearch: true });
-      if (hit) return hit;
-      if (req.mode === 'navigate') return (await cache.match('index.html')) || Response.error();
-      return Response.error();
+    const nav = req.mode === 'navigate';
+    const hit = (await cache.match(req, { ignoreSearch: true })) || (nav ? await cache.match('index.html') : undefined);
+    if (hit) {
+      if (nav) e.waitUntil(refreshShell());
+      return hit;
     }
+    // 캐시에 없는 파일(처음 쓰는 SDK 등): 받아서 저장해 두고 다음부터는 캐시에서
+    const res = await fetch(req);
+    if (res.ok && res.type === 'basic') cache.put(req, res.clone());
+    return res;
   })());
 });
 
@@ -73,7 +106,7 @@ self.addEventListener('periodicsync', e => {
 // 서버 푸시(내용 없는 신호): 기기 데이터로 알림을 만듦
 self.addEventListener('push', e => {
   e.waitUntil(CWStore.handlePush(self.registration).catch(() =>
-    self.registration.showNotification('쿠폰 지갑', { body: '확인할 쿠폰이 있는지 앱을 열어 보세요', icon: 'icon-192.png', tag: 'daily' })));
+    self.registration.showNotification('쿠폰 지갑', { body: '확인할 쿠폰이 있는지 앱을 열어 보세요', icon: CWStore.ICON, tag: 'daily' })));
 });
 
 self.addEventListener('notificationclick', e => {
