@@ -11,9 +11,11 @@ export const LIMITER_MAX_KEYS = 50_000;
 
 export function createLimiter(limit: number, windowMs: number, maxKeys = LIMITER_MAX_KEYS): Limiter {
   const hits = new Map<string, { start: number; n: number }>();
+  let sweptAt = -Infinity;
   return {
     check(key, now = Date.now()) {
-      if (hits.size >= Math.min(10_000, maxKeys)) for (const [k, v] of hits) if (now - v.start >= windowMs) hits.delete(k); // 만료 정리
+      // 만료 정리: 키가 많을 때 요청마다 전체를 훑지 않게 1초에 한 번만
+      if (hits.size >= Math.min(10_000, maxKeys) && now - sweptAt >= 1000) { sweptAt = now; for (const [k, v] of hits) if (now - v.start >= windowMs) hits.delete(k); }
       if (hits.size >= maxKeys) { // 그래도 넘치면 오래 전에 들어온 키부터 제거(Map은 넣은 순서 유지)
         let drop = hits.size - Math.floor(maxKeys * 0.9);
         for (const k of hits.keys()) { if (drop-- <= 0) break; hits.delete(k); }

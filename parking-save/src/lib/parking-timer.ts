@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { calculateFee, type FeeRule } from "@/domain/fee";
 import { operatingAt, type ScheduleRow } from "@/domain/operating";
-import { kstYmd } from "@/lib/time";
+import { kstYmd, MAX_STAY_DAYS } from "@/lib/time";
 
 export interface TimerHolidays { from: string; to: string; dates: string[] }
 /** schedules: 운영 종료 알림용(이전 버전 저장분에는 없을 수 있음) */
@@ -69,6 +69,8 @@ export function timerStatus(t: ParkingTimer, nowMs: number): TimerStatus {
   const s = Date.parse(t.startedAt);
   const end = Math.max(nowMs, s + 60_000);
   const elapsedMin = Math.max(0, Math.floor((nowMs - s) / 60_000));
+  // 끄지 않고 잊은 타이머: 기간이 길수록 계산이 무거워져(15초마다) 휴대폰이 느려지므로 최대 주차 기간을 넘으면 계산하지 않음
+  if (end - s > MAX_STAY_DAYS * 86400_000) return { kind: "UNKNOWN", elapsedMin, reason: `${MAX_STAY_DAYS}일이 넘어 계산하지 않습니다. 주차가 끝났으면 타이머를 종료하세요`, code: "TIMER_TOO_LONG" };
   const at = (e: number) => calculateFee({ startAt: new Date(s), endAt: new Date(e), rules: t.rules, holidays: holidaysFor(t, s, e) });
   const cur = at(end);
   if (cur.status !== "OK") return { kind: "UNKNOWN", elapsedMin, reason: cur.detail, code: cur.reason };

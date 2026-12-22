@@ -106,3 +106,70 @@ describe("데모 공휴일 달력", () => {
     expect(h.dates.every((d) => d >= h.from && d <= h.to && !Number.isNaN(Date.parse(d)))).toBe(true);
   });
 });
+
+import { calculateFee, type FeeRule } from "@/domain/fee";
+import { getLotDetail, loadHolidays } from "@/server/search";
+import { timerStatus } from "@/lib/parking-timer";
+describe("자정을 넘는 무료 시간대는 시작한 날 규칙", () => {
+  const rules: FeeRule[] = [{ ruleType: "BASE", amount: 1000, durationMinutes: 60, dayType: "EVERYDAY" }, { ruleType: "ADDITIONAL", amount: 1000, durationMinutes: 60, dayType: "EVERYDAY" }, { ruleType: "FREE", dayType: "SATURDAY", startTime: "22:00", endTime: "06:00" }];
+  const amt = (a: string, b: string, holidays = new Set<string>()) => { const r = calculateFee({ startAt: new Date(a + "+09:00"), endAt: new Date(b + "+09:00"), rules, holidays }); return r.status === "OK" ? r.amount : r.reason; };
+  it("토 22:00~06:00 무료: 일요일 새벽 무료, 토요일 새벽 유료", () => {
+    expect(amt("2026-11-22T00:00", "2026-11-22T05:00")).toBe(0);
+    expect(amt("2026-11-21T00:00", "2026-11-21T05:00")).toBe(5000);
+    expect(amt("2026-11-21T22:00", "2026-11-22T06:00")).toBe(0);
+  });
+});
+describe("전날 공휴일", () => {
+  it("성탄절 다음 날 새벽 판정을 위해 전날 공휴일도 읽음(커버리지 요구 범위는 그대로)", async () => {
+    const db = await createSqliteDb(":memory:"); await migrate(db);
+    await db.run("INSERT INTO holiday_coverage(source_name, from_date, to_date, collected_at) VALUES ('T','2026-12-26','2026-12-31','2026-12-20T00:00:00Z')");
+    await db.run("INSERT INTO holidays(date, name, source_name, collected_at) VALUES ('2026-12-25','성탄절','T','2026-12-20T00:00:00Z')");
+    const h = await loadHolidays(db, new Date("2026-12-26T00:30:00+09:00"), new Date("2026-12-26T01:30:00+09:00"), new Date("2026-12-21T00:00:00Z"));
+    expect(h && [...h]).toEqual(["2026-12-25"]);
+  });
+});
+describe("범위 밖 시설·저장 단위·오래된 타이머", () => {
+  it("EXCLUDED 시설은 상세에서도 제외", async () => {
+    const db = await createSqliteDb(":memory:"); await migrate(db);
+    const add = (id: string, st: string) => db.run("INSERT INTO parking_lots(source_name, source_record_id, name, parking_type, ownership_type, collected_at, data_status, created_at, updated_at) VALUES ('T',?,'x','OFF_STREET','PUBLIC','2026-12-01',?,'2026-12-01','2026-12-01')", [id, st]);
+    await add("1", "ACTIVE"); await add("2", "EXCLUDED_SCOPE");
+    expect(await getLotDetail(db, 1, null)).not.toBeNull();
+    expect(await getLotDetail(db, 2, null)).toBeNull();
+  });
+  it("savepoint: 실패한 부분만 되돌리고 바깥 트랜잭션은 유지", async () => {
+    const db = await createSqliteDb(":memory:"); await migrate(db);
+    await db.exec("CREATE TABLE t(n INTEGER)");
+    await db.transaction(async () => {
+      await db.savepoint(async () => { await db.run("INSERT INTO t VALUES (1)"); });
+      await db.savepoint(async () => { await db.run("INSERT INTO t VALUES (2)"); throw new Error("x"); }).catch(() => {});
+      await db.run("INSERT INTO t VALUES (3)");
+    });
+    expect((await db.all<{ n: number }>("SELECT n FROM t ORDER BY n")).map((r) => r.n)).toEqual([1, 3]);
+  });
+  it("31일 넘게 켜 둔 타이머는 계산하지 않음", () => {
+    const now = Date.parse("2026-12-22T00:00:00Z");
+    const t = { lotId: 1, name: "a", rules: [{ ruleType: "FREE", dayType: "EVERYDAY" }] as FeeRule[], holidays: null };
+    expect(timerStatus({ ...t, startedAt: new Date(now - 32 * 86400_000).toISOString() }, now)).toMatchObject({ kind: "UNKNOWN", code: "TIMER_TOO_LONG" });
+    expect(timerStatus({ ...t, startedAt: new Date(now - 86400_000).toISOString() }, now).kind).toBe("OK");
+  });
+});
+
+import path from "node:path";
+import { FixtureAdapter } from "@/collector/fixture-adapter";
+import { runSync } from "@/collector/runner";
+describe("수집 중 한 시설 저장이 도중에 실패", () => {
+  it("요금 규칙이 일부만 남지 않고, 다음 수집에서 정상 저장됨", async () => {
+    const db = await createSqliteDb(":memory:"); await migrate(db);
+    const adapter = new FixtureAdapter("STANDARD_SAMPLE", path.resolve(import.meta.dirname, "fixtures/standard-parking.sample.json"));
+    const run = db.run.bind(db);
+    db.run = async (sql, params) => { if (sql.startsWith("INSERT INTO fee_rules") && params?.[1] === "ADDITIONAL") throw new Error("fail"); return run(sql, params); };
+    const first = await runSync(db, adapter, new Date("2026-11-08T00:00:00Z"));
+    expect(first.errors).toBeGreaterThan(0);
+    const lot = () => db.get<{ id: number }>("SELECT id FROM parking_lots WHERE source_record_id='SYN-1'");
+    expect(await lot()).toBeUndefined(); // 기본요금만 있는 반쪽 시설이 남지 않음
+    db.run = run;
+    await runSync(db, adapter, new Date("2026-11-09T00:00:00Z"));
+    const id = (await lot())!.id;
+    expect((await db.all<{ t: string }>("SELECT rule_type t FROM fee_rules WHERE parking_lot_id=? ORDER BY id", [id])).map((r) => r.t)).toEqual(["BASE", "ADDITIONAL"]);
+  });
+});

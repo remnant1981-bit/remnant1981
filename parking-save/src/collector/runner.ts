@@ -58,6 +58,9 @@ export async function runSync(db: Db, adapter: SourceAdapter, now = new Date()):
         if (collided) lot.qualityFlags.push("SOURCE_KEY_COLLISION");
         const hash = sha(stable(row));
         if (lot.sourceUpdatedAt && (!newestBase || lot.sourceUpdatedAt > newestBase)) newestBase = lot.sourceUpdatedAt;
+        // 한 시설은 모두 저장되거나 전혀 저장되지 않게: 중간에 실패하면 일부 요금 규칙(예: 일 최대요금)만 빠진 채 남아 요금이 잘못 계산되고,
+        // 원문 연결만 갱신돼 다음 수집에서 '변경 없음'으로 넘어가 복구되지 않는다
+        const saved = await db.savepoint(async () => {
         await db.run("INSERT OR IGNORE INTO source_raw_records(source_name, source_record_id, payload_json, payload_hash, source_updated_at, collected_at) VALUES (?,?,?,?,?,?)",
           [adapter.sourceName, key, JSON.stringify(row), hash, lot.sourceUpdatedAt, startedAt]);
         const raw = (await db.get<{ id: number }>("SELECT id FROM source_raw_records WHERE source_name=? AND source_record_id=? AND payload_hash=?", [adapter.sourceName, key, hash]))!;
@@ -65,7 +68,7 @@ export async function runSync(db: Db, adapter: SourceAdapter, now = new Date()):
         // 원문이 같아도 정규화 결과(품질 플래그)가 달라졌으면 다시 저장 — 정규화 규칙을 고친 뒤 기존 시설에도 반영되게
         if (existing && existing.raw_record_id === raw.id && existing.quality_flags === JSON.stringify(lot.qualityFlags)) {
           await db.run("UPDATE parking_lots SET collected_at=?, data_status='ACTIVE', fee_note=?, quality_flags=? WHERE id=?", [startedAt, lot.feeNote, JSON.stringify(lot.qualityFlags), existing.id]);
-          sum.unchanged++; continue;
+          return { kind: "unchanged" as const, id: existing.id };
         }
         const flags = JSON.stringify(lot.qualityFlags);
         let id: number;
@@ -76,13 +79,11 @@ export async function runSync(db: Db, adapter: SourceAdapter, now = new Date()):
             [lot.name, lot.operatorName, lot.parkingType, lot.ownershipType, lot.address, lot.roadAddress, lot.latitude, lot.longitude, lot.totalSpaces, lot.phone, lot.feeNote, lot.sourceUpdatedAt, startedAt, flags, startedAt, raw.id, id]);
           await db.run("DELETE FROM fee_rules WHERE parking_lot_id=?", [id]);
           await db.run("DELETE FROM operating_schedules WHERE parking_lot_id=?", [id]);
-          sum.updated++;
         } else {
           await db.run(`INSERT INTO parking_lots(source_name, source_record_id, name, operator_name, parking_type, ownership_type, address, road_address, latitude, longitude, total_spaces, phone, fee_note,
             source_updated_at, collected_at, data_status, quality_flags, created_at, updated_at, raw_record_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?,?,?,?)`,
             [adapter.sourceName, key, lot.name, lot.operatorName, lot.parkingType, lot.ownershipType, lot.address, lot.roadAddress, lot.latitude, lot.longitude, lot.totalSpaces, lot.phone, lot.feeNote, lot.sourceUpdatedAt, startedAt, flags, startedAt, startedAt, raw.id]);
           id = (await db.get<{ id: number }>("SELECT id FROM parking_lots WHERE source_name=? AND source_record_id=?", [adapter.sourceName, key]))!.id;
-          sum.inserted++;
         }
         for (const f of lot.feeRules) {
           await db.run(`INSERT INTO fee_rules(parking_lot_id, rule_type, amount, duration_minutes, valid_day_type, daily_max_basis, free_flag, source_record_id, verified_at) VALUES (?,?,?,?,?,?,?,?,?)`,
@@ -92,7 +93,10 @@ export async function runSync(db: Db, adapter: SourceAdapter, now = new Date()):
           await db.run(`INSERT INTO operating_schedules(parking_lot_id, day_type, open_time, close_time, all_day_flag, closed_flag, holiday_policy, source_record_id, verified_at) VALUES (?,?,?,?,?,0,?,?,?)`,
             [id, sc.dayType, sc.openTime, sc.closeTime, sc.allDay ? 1 : 0, sc.assumed ? "SUNDAY_ASSUMED" : null, key, lot.sourceUpdatedAt]);
         }
-        touched.push(id);
+        return { kind: existing ? "updated" as const : "inserted" as const, id };
+        });
+        sum[saved.kind]++;
+        if (saved.kind !== "unchanged") touched.push(saved.id);
       } catch (e) {
         sum.errors++;
         logWarn("sync.row_error", { source: adapter.sourceName, error: errText(e) });
