@@ -63,7 +63,7 @@ export function parseSearchParams(q: URLSearchParams, resolved?: ResolvedPlace |
   if (!Number.isFinite(rad) || rad < 100 || rad > MAX_RADIUS) return bad("INVALID_RADIUS", `검색 반경은 100~${MAX_RADIUS}m 범위여야 합니다.`);
 
   const startAt = parseOffsetIso(q.get("startAt")), endAt = parseOffsetIso(q.get("endAt"));
-  if (!startAt || !endAt) return bad("INVALID_PERIOD", "주차 시작·종료 일시를 오프셋 포함 ISO 8601 형식으로 입력하세요.");
+  if (!startAt || !endAt) return bad("INVALID_PERIOD", "주차 시작·종료 일시를 확인할 수 없습니다. 날짜와 시각을 다시 선택하세요(API는 시간대를 포함한 ISO 8601 형식).");
   if (endAt <= startAt) return bad("INVALID_PERIOD", "종료 일시는 시작 일시보다 늦어야 합니다.");
   if (endAt.getTime() - startAt.getTime() > MAX_STAY_DAYS * 86400_000) return bad("PERIOD_TOO_LONG", `주차 기간은 최대 ${MAX_STAY_DAYS}일입니다.`);
 

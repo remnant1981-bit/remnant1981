@@ -19,6 +19,10 @@ const outPath = arg("out", "./data/demo/parking-save-demo.html");
 // --data <json>: 이전 빌드의 데이터(JSON)를 그대로 다시 써서 화면만 새로 만든다(수집 DB가 없을 때).
 const dataPath = arg("data", "");
 const data = dataPath ? JSON.parse(fs.readFileSync(dataPath, "utf8")) : fromDb();
+// 직접 입력한 데모 달력(DEMO_HOLIDAYS)을 쓰는 데이터만 holidays.json의 최신 달력으로 바꾼다(해가 바뀌면 이 파일을 갱신).
+// 공휴일 데이터가 아예 없으면 넣지 않는다(판정 불가로 표시 — 기존 원칙)
+const manual = JSON.parse(fs.readFileSync(path.join(here, "holidays.json"), "utf8"));
+if (data.holidays?.source === manual.source && data.holidays.to < manual.to) data.holidays = { source: manual.source, from: manual.from, to: manual.to, dates: manual.dates };
 function fromDb() {
   if (!fs.existsSync(dbPath)) { console.error(`DB 파일이 없습니다: ${dbPath}`); process.exit(1); }
 

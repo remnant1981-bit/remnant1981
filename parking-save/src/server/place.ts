@@ -16,6 +16,8 @@ const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); retu
 export async function resolveDestination(db: Db, text: string): Promise<ResolvedPlace | null> {
   const tokens = text.trim().split(/\s+/).filter(Boolean).slice(0, 4);
   if (tokens.length === 0 || tokens.join("").length < PLACE_MIN_LEN || tokens.join(" ").length > 100) return null;
+  const lm = findLandmark(text); // 주요 장소는 이름이 같은 다른 지역보다 먼저(landmarks.ts 설명 참고)
+  if (lm) return { lat: lm.lat, lng: lm.lng, label: text.trim().replace(/\s+/g, " "), region: "", matches: 0, otherRegions: [] };
   const excluded = mockEnabled() ? [] : NON_PRODUCTION_SOURCES;
   const cond = tokens.map(() => "(name LIKE ? ESCAPE '\\' OR road_address LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\')").join(" AND ");
   const args: Array<string | number> = tokens.flatMap((t) => { const p = `%${esc(t)}%`; return [p, p, p]; });
@@ -24,9 +26,6 @@ export async function resolveDestination(db: Db, text: string): Promise<Resolved
      WHERE data_status NOT LIKE 'EXCLUDED%' AND latitude IS NOT NULL AND longitude IS NOT NULL AND ${cond}
      ${excluded.length ? `AND source_name NOT IN (${excluded.map(() => "?").join(",")})` : ""} LIMIT 2000`, [...args, ...excluded]);
   if (rows.length === 0) {
-    // 역·공항·번화가처럼 주차장 이름·주소에 없는 장소는 보조 목록의 대략 좌표로
-    const lm = findLandmark(text);
-    if (lm) return { lat: lm.lat, lng: lm.lng, label: text.trim().replace(/\s+/g, " "), region: "", matches: 0, otherRegions: [] };
     // 원천 주소가 도로명 위주라 '역삼동'처럼 동·읍·면 이름으로는 안 잡히는 경우가 많음 → 끝 글자를 떼고 한 번 더(역삼동 → 역삼)
     const loose = tokens.map(stripUnit);
     return loose.some((t, i) => t !== tokens[i]) ? (async () => { const r = await resolveDestination(db, loose.join(" ")); return r ? { ...r, label: text.trim().replace(/\s+/g, " ") } : null; })() : null;

@@ -87,3 +87,22 @@ describe("주요 장소 보조 목록", () => {
     expect(findLandmark("")).toBeNull();
   });
 });
+
+import fs from "node:fs";
+import { createSqliteDb, migrate } from "@/server/db";
+import { resolveDestination } from "@/server/place";
+describe("주요 장소는 같은 글자의 다른 지역보다 먼저", () => {
+  it("명동 → 서울(대전 봉명동 아님), 지역명을 붙이면 이름 검색", async () => {
+    const db = await createSqliteDb(":memory:"); await migrate(db);
+    await db.run("INSERT INTO parking_lots(source_name, source_record_id, name, parking_type, ownership_type, road_address, latitude, longitude, collected_at, data_status, created_at, updated_at) VALUES ('T','1','봉명동 공영','OFF_STREET','PUBLIC','대전광역시 유성구 봉명동 1',36.36,127.34,'2026-12-01','ACTIVE','2026-12-01','2026-12-01')");
+    expect((await resolveDestination(db, "명동"))?.lat).toBeCloseTo(37.56, 1);
+    expect((await resolveDestination(db, "대전 봉명동"))?.lat).toBeCloseTo(36.36, 1);
+  });
+});
+describe("데모 공휴일 달력", () => {
+  it("날짜가 범위 안·중복 없음", () => {
+    const h = JSON.parse(fs.readFileSync("scripts/demo/holidays.json", "utf8")) as { from: string; to: string; dates: string[] };
+    expect(new Set(h.dates).size).toBe(h.dates.length);
+    expect(h.dates.every((d) => d >= h.from && d <= h.to && !Number.isNaN(Date.parse(d)))).toBe(true);
+  });
+});
