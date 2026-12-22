@@ -107,7 +107,8 @@ export async function loadHolidays(db: Db, start: Date, end: Date, now = new Dat
   const cutoff = new Date(now.getTime() - HOLIDAY_COVERAGE_MAX_AGE_DAYS * 86400_000).toISOString();
   const cov = await db.get("SELECT 1 AS ok FROM holiday_coverage WHERE from_date <= ? AND to_date >= ? AND collected_at >= ? LIMIT 1", [from, to, cutoff]);
   if (!cov) return null;
-  const rows = await db.all<{ date: string }>("SELECT date FROM holidays WHERE date BETWEEN ? AND ?", [from, to]);
+  // 자정을 넘는 운영·무료 시간은 '시작한 날(전날)' 규칙을 따르므로 전날의 공휴일도 함께 읽음
+  const rows = await db.all<{ date: string }>("SELECT date FROM holidays WHERE date BETWEEN ? AND ?", [kstYmd(start.getTime() - 86400_000), to]);
   return new Set(rows.map((r) => r.date));
 }
 
@@ -358,7 +359,7 @@ export async function occupancyTrendFor(db: Db, lotId: number, startAt: Date, no
 export async function getLotDetail(db: Db, id: number, period: { startAt: Date; endAt: Date } | null, now = new Date()) {
   if (mockEnabled()) await refreshMockOccupancy(db, now);
   const lot = await db.get<LotRow>("SELECT * FROM parking_lots WHERE id=?", [id]);
-  if (!lot) return null;
+  if (!lot || lot.data_status.startsWith("EXCLUDED")) return null; // 서비스 범위 밖(민영 등)은 상세·비교·API에서도 제외
   const feeRules = await db.all<FeeRow>("SELECT * FROM fee_rules WHERE parking_lot_id=? ORDER BY id", [id]);
   const schedules = await db.all<SchedRow>("SELECT * FROM operating_schedules WHERE parking_lot_id=?", [id]);
   const occupancy = await occupancyFor(db, id, now);

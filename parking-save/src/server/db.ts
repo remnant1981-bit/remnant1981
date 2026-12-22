@@ -15,6 +15,8 @@ export interface Db {
    * D1: 트랜잭션 API가 없어 그냥 실행(원자성 없음 — 호출부는 원자성에 의존하지 말 것).
    */
   transaction<T>(fn: () => Promise<T>): Promise<T>;
+  /** 트랜잭션 안에서 일부만 되돌릴 수 있는 단위(한 행 저장). 실패하면 그 안의 쓰기만 취소하고 재던짐. D1: 그냥 실행 */
+  savepoint<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 /** Cloudflare D1 바인딩 어댑터(배포 환경 전용, 로컬에서는 미검증). */
@@ -44,6 +46,7 @@ export function createD1Db(d1: D1LikeDb): Db {
       await d1.exec(sql);
     },
     transaction: (fn) => fn(),
+    savepoint: (fn) => fn(),
   };
 }
 
@@ -54,7 +57,7 @@ export async function createSqliteDb(file: string): Promise<Db> {
   const raw = new DatabaseSync(file);
   let depth = 0, txChain: Promise<void> = Promise.resolve();
   raw.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = " + (file === ":memory:" ? "MEMORY" : "WAL") + ";");
-  return {
+  const self: Db = {
     async all(sql, params = []) {
       return raw.prepare(sql).all(...params).map((r) => ({ ...r })) as never; // null-prototype → 일반 객체
     },
@@ -68,6 +71,18 @@ export async function createSqliteDb(file: string): Promise<Db> {
     },
     async exec(sql) {
       raw.exec(sql);
+    },
+    async savepoint(fn) {
+      if (depth === 0) return self.transaction(fn);
+      raw.exec("SAVEPOINT sp_row");
+      try {
+        const out = await fn();
+        raw.exec("RELEASE sp_row");
+        return out;
+      } catch (e) {
+        try { raw.exec("ROLLBACK TO sp_row; RELEASE sp_row"); } catch { /* 이미 종료 */ }
+        throw e;
+      }
     },
     async transaction(fn) {
       if (depth > 0) return fn(); // 이미 트랜잭션 안(중첩은 바깥에 합류)
@@ -90,6 +105,7 @@ export async function createSqliteDb(file: string): Promise<Db> {
       }
     },
   };
+  return self;
 }
 
 export async function migrate(db: Db, dir = path.resolve(process.cwd(), "migrations")): Promise<string[]> {

@@ -812,7 +812,8 @@ details.more[open] > summary::after { content: "▴"; }
     if (!t) { el.hidden = true; el.innerHTML = ""; return; }
     const l = LOTS[t.i], s = Date.parse(t.at), now = Date.now(), end = Math.max(now, s + 60000);
     const fee = (e) => PS.calculateFee({ startAt: new Date(s), endAt: new Date(e), rules: l.rules, holidays: holidaysFor(new Date(s), new Date(e)) });
-    const cur = fee(end), el2 = Math.floor((now - s) / 60000);
+    // 끄지 않고 잊은 타이머는 31일까지만 계산(앱과 동일 — 오래될수록 계산이 무거움)
+    const cur = end - s > 31 * 86400000 ? { status: "UNKNOWN", reason: "31일이 넘어 계산하지 않음 — 주차가 끝났으면 타이머를 종료하세요" } : fee(end), el2 = Math.floor((now - s) / 60000);
     let next = null;
     if (cur.status === "OK") for (let m = 1; m <= 1440; m++) { const e = Math.ceil(end / 60000) * 60000 + m * 60000, r = fee(e); if (r.status !== "OK") break; if (r.amount > cur.amount) { next = { at: e - 60000, fee: r.amount }; break; } }
     el.innerHTML = `<h2 id="timer-h" style="margin:0;font-size:16px">주차 중: ${esc(l.name)}</h2>

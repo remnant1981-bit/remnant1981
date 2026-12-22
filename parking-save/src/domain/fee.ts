@@ -40,13 +40,13 @@ function parseHm(s: string): number | null {
   const v = Number(m[1]) * 60 + Number(m[2]);
   return Number(m[2]) < 60 && v <= 1440 ? v : null;
 }
-/** 분 단위 [start,end) 구간 목록 (0~1440). 자정 통과는 두 구간으로 분할. null = 형식 오류 */
-function windows(r: FeeRule): Array<[number, number]> | null {
-  if (r.startTime == null && r.endTime == null) return [[0, 1440]];
+/** 무료 시간대를 '시작한 날' 구간과 자정을 넘어 '다음 날'로 이어지는 구간으로 나눔(분 단위 [start,end)). null = 형식 오류 */
+function windows(r: FeeRule): { today: [number, number]; nextDay: [number, number] | null } | null {
+  if (r.startTime == null && r.endTime == null) return { today: [0, 1440], nextDay: null };
   if (r.startTime == null || r.endTime == null) return null;
   const s = parseHm(r.startTime), e = parseHm(r.endTime);
   if (s == null || e == null || s === e) return null;
-  return s < e ? [[s, e]] : [[s, 1440], [0, e]];
+  return s < e ? { today: [s, e], nextDay: null } : { today: [s, 1440], nextDay: e > 0 ? [0, e] : null };
 }
 function unionLength(ws: Array<[number, number]>, from: number, to: number): number {
   const clipped = ws.map(([a, b]) => [Math.max(a, from), Math.min(b, to)] as [number, number]).filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
@@ -105,15 +105,17 @@ export function calculateFee(input: FeeInput): FeeResult {
   for (let ds = kstDayStart(s); ds < e; ds += DAY_MS) {
     const a = Math.max(s, ds), b = Math.min(e, ds + DAY_MS);
     const ymd = kstYmd(ds);
-    const wd = kstWeekday(ds);
-    const dayType: DayType = input.holidays?.has(ymd) ? "HOLIDAY" : wd === 0 ? "SUNDAY" : wd === 6 ? "SATURDAY" : "WEEKDAY";
+    const dayTypeOf = (ms: number): DayType => { const wd = kstWeekday(ms); return input.holidays?.has(kstYmd(ms)) ? "HOLIDAY" : wd === 0 ? "SUNDAY" : wd === 6 ? "SATURDAY" : "WEEKDAY"; };
+    const dayType = dayTypeOf(ds);
     const pick = (t: RuleType) => {
       const specific = input.rules.filter((r) => r.ruleType === t && r.dayType === dayType);
       return specific.length ? specific : input.rules.filter((r) => r.ruleType === t && r.dayType === "EVERYDAY");
     };
-    // 무료 시간대: 해당 요일 규칙 + 매일 규칙의 합집합
-    const freeRules = input.rules.filter((r) => r.ruleType === "FREE" && (r.dayType === dayType || r.dayType === "EVERYDAY"));
-    const freeWs = freeRules.flatMap((r) => windows(r)!);
+    // 무료 시간대: 해당 요일 규칙 + 매일 규칙의 합집합. 자정을 넘긴 새벽 구간은 전날 규칙을 따름(토 22:00~06:00 무료 → 일요일 새벽이 무료)
+    const freeOn = (dt: DayType) => input.rules.filter((r) => r.ruleType === "FREE" && (r.dayType === dt || r.dayType === "EVERYDAY"));
+    const carried = freeOn(dayTypeOf(ds - DAY_MS)).filter((r) => windows(r)!.nextDay);
+    const freeRules = [...new Set([...freeOn(dayType), ...carried])];
+    const freeWs = [...freeOn(dayType).map((r) => windows(r)!.today), ...carried.map((r) => windows(r)!.nextDay!)];
     const fromMin = (a - ds) / 60000, toMin = (b - ds) / 60000;
     const minutes = toMin - fromMin;
     const freeMinutes = unionLength(freeWs, fromMin, toMin);
