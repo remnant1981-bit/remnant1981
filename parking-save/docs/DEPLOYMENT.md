@@ -30,7 +30,7 @@ curl -s localhost:3000/api/health
 
 | 변수 | 필수 | 설명 |
 |---|---|---|
-| `SITE_URL` | 예 | 운영 도메인(https). 네이버 지도 `appname`·canonical |
+| `SITE_URL` | 예 | 운영 도메인(https). 네이버 지도 `appname`·canonical·사이트맵. 없거나 localhost면 헬스체크가 `degraded`(`SITE_URL_MISSING`) |
 | `ADMIN_API_TOKEN` | 예 | 32자 이상 무작위. 없으면 관리자 API 비활성(수집 불가). `openssl rand -base64 32` |
 | `DATA_GO_KR_SERVICE_KEY` | 예 | 표준데이터·특일 정보 공용 |
 | `SEOUL_OPENAPI_KEY` | 선택 | 서울 실시간. 없으면 서울 job 거부 |
