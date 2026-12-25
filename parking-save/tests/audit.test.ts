@@ -139,6 +139,27 @@ describe("헬스체크", () => {
     expect(JSON.stringify(ok)).not.toMatch(/token|key/i);
     setDb(undefined); resetAppDbForTest();
   });
+  it("운영 설치 점검: 데이터 없음·사이트 주소 미설정을 알림", async () => {
+    const { setDb } = await import("@/server/db");
+    const { resetAppDbForTest } = await import("@/server/app-db");
+    const { resetDataReadyForTest } = await import("@/server/data-ready");
+    const db = await createSqliteDb(":memory:"); await migrate(db);
+    const t = new Date(Date.now() - 3_600_000).toISOString();
+    await db.run("INSERT INTO source_sync_logs(source_name, started_at, finished_at, status) VALUES ('DATA_GO_KR_15012896',?,?,'SUCCESS')", [t, t]);
+    setDb(db); resetAppDbForTest(); resetDataReadyForTest();
+    const env = process.env as Record<string, string | undefined>, saved = { m: env.PARKING_MOCK_DATA, n: env.NODE_ENV, s: env.SITE_URL };
+    try {
+      env.PARKING_MOCK_DATA = "false"; env.NODE_ENV = "production"; delete env.SITE_URL;
+      const { GET } = await import("@/app/api/health/route");
+      expect((await (await GET()).json()).issues).toEqual(["NO_DATA", "SITE_URL_MISSING"]);
+      await db.run("INSERT INTO parking_lots(source_name, source_record_id, name, parking_type, ownership_type, collected_at, data_status, created_at, updated_at) VALUES ('T','1','x','OFF_STREET','PUBLIC',?, 'ACTIVE',?,?)", [t, t, t]);
+      env.SITE_URL = "https://example.kr"; resetDataReadyForTest();
+      expect((await (await GET()).json()).status).toBe("ok");
+    } finally {
+      for (const [k, v] of [["PARKING_MOCK_DATA", saved.m], ["NODE_ENV", saved.n], ["SITE_URL", saved.s]] as const) { if (v === undefined) delete env[k]; else env[k] = v; }
+      setDb(undefined); resetAppDbForTest(); resetDataReadyForTest();
+    }
+  });
 
   it("DB를 열 수 없으면 503", async () => {
     const { resetAppDbForTest } = await import("@/server/app-db");

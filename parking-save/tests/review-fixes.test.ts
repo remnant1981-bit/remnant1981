@@ -84,6 +84,8 @@ describe("주요 장소 보조 목록", () => {
     expect(findLandmark("홍대")?.label).toBe("홍대입구");
     expect(findLandmark(" 제주 공항 ")?.lat).toBeCloseTo(33.51, 1);
     expect(findLandmark("없는곳")).toBeNull();
+    expect(findLandmark("서울 시청")?.lat).toBeCloseTo(37.566, 2);
+    expect(findLandmark("ddp")?.label).toBe("동대문디자인플라자");
     expect(findLandmark("")).toBeNull();
   });
 });

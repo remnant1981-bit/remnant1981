@@ -23,6 +23,8 @@ import { logError } from "@/server/log";
 import { resolveDestination } from "@/server/place";
 import { walkMinutesEstimate } from "@/domain/geo";
 import { countUsage } from "@/server/usage";
+import { dataReady } from "@/server/data-ready";
+import { DataNotReady } from "@/components/DataNotReady";
 
 export async function generateMetadata(): Promise<Metadata> { return { title: dict(await getLang()).search.title }; }
 const LIMIT_STEPS = [20, 50, 100] as const;
@@ -144,6 +146,7 @@ export default async function SearchPage({ searchParams }: { searchParams: Promi
             : <ResultsMap lang={lang} tile={mp.tile} center={c} radiusMeters={parsed.params.radiusMeters} items={mapItems} />; })()
       )}
       {res.items.length === 0 ? (
+        !(mockEnabled() || await dataReady(await getAppDb())) ? <div className="mt-6"><DataNotReady lang={lang} /></div> :
         <div className="mt-6 rounded border border-gray-300 p-4" role="status">
           <p className="font-semibold">{S.empty}</p>
           <p className="mt-1 text-sm">{S.emptyHint} <Link href="/" className="underline">{S.home}</Link></p>
